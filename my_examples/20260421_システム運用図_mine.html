@@ -1,0 +1,1359 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>システム運用図</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&family=Noto+Serif+JP:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; padding: 0; background: oklch(0.98 0.005 85); }
+  body { font-family: 'Noto Sans JP', sans-serif; }
+</style>
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+// ============================================================
+// design-canvas.jsx — DesignCanvas, DCSection, DCArtboard, etc.
+// ============================================================
+
+const DC = {
+  bg: '#f0eee9',
+  grid: 'rgba(0,0,0,0.06)',
+  label: 'rgba(60,50,40,0.7)',
+  title: 'rgba(40,30,20,0.85)',
+  subtitle: 'rgba(60,50,40,0.6)',
+  postitBg: '#fef4a8',
+  postitText: '#5a4a2a',
+  font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+};
+
+if (typeof document !== 'undefined' && !document.getElementById('dc-styles')) {
+  const s = document.createElement('style');
+  s.id = 'dc-styles';
+  s.textContent = [
+    '.dc-editable{cursor:text;outline:none;white-space:nowrap;border-radius:3px;padding:0 2px;margin:0 -2px}',
+    '.dc-editable:focus{background:#fff;box-shadow:0 0 0 1.5px #c96442}',
+    '[data-dc-slot]{transition:transform .18s cubic-bezier(.2,.7,.3,1)}',
+    '[data-dc-slot].dc-dragging{transition:none;z-index:10;pointer-events:none}',
+    '[data-dc-slot].dc-dragging .dc-card{box-shadow:0 12px 40px rgba(0,0,0,.25),0 0 0 2px #c96442;transform:scale(1.02)}',
+    '.dc-card{transition:box-shadow .15s,transform .15s}',
+    '.dc-card *{scrollbar-width:none}',
+    '.dc-card *::-webkit-scrollbar{display:none}',
+    '.dc-labelrow{display:flex;align-items:center;gap:4px;height:24px}',
+    '.dc-grip{cursor:grab;display:flex;align-items:center;padding:5px 4px;border-radius:4px;transition:background .12s}',
+    '.dc-grip:hover{background:rgba(0,0,0,.08)}',
+    '.dc-grip:active{cursor:grabbing}',
+    '.dc-labeltext{cursor:pointer;border-radius:4px;padding:3px 6px;display:flex;align-items:center;transition:background .12s}',
+    '.dc-labeltext:hover{background:rgba(0,0,0,.05)}',
+    '.dc-expand{position:absolute;bottom:100%;right:0;margin-bottom:5px;z-index:2;opacity:0;transition:opacity .12s,background .12s;',
+    '  width:22px;height:22px;border-radius:5px;border:none;cursor:pointer;padding:0;',
+    '  background:transparent;color:rgba(60,50,40,.7);display:flex;align-items:center;justify-content:center}',
+    '.dc-expand:hover{background:rgba(0,0,0,.06);color:#2a251f}',
+    '[data-dc-slot]:hover .dc-expand{opacity:1}',
+  ].join('\n');
+  document.head.appendChild(s);
+}
+
+const DCCtx = React.createContext(null);
+
+const DC_STATE_FILE = '.design-canvas.state.json';
+
+function DesignCanvas({ children, minScale, maxScale, style }) {
+  const [state, setState] = React.useState({ sections: {}, focus: null });
+  const [ready, setReady] = React.useState(false);
+  const didRead = React.useRef(false);
+  const skipNextWrite = React.useRef(false);
+
+  React.useEffect(() => {
+    let off = false;
+    fetch('./' + DC_STATE_FILE)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((saved) => {
+        if (off || !saved || !saved.sections) return;
+        skipNextWrite.current = true;
+        setState((s) => ({ ...s, sections: saved.sections }));
+      })
+      .catch(() => {})
+      .finally(() => { didRead.current = true; if (!off) setReady(true); });
+    const t = setTimeout(() => { if (!off) setReady(true); }, 150);
+    return () => { off = true; clearTimeout(t); };
+  }, []);
+
+  React.useEffect(() => {
+    if (!didRead.current) return;
+    if (skipNextWrite.current) { skipNextWrite.current = false; return; }
+    const t = setTimeout(() => {
+      window.omelette?.writeFile(DC_STATE_FILE, JSON.stringify({ sections: state.sections })).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [state.sections]);
+
+  const registry = {};
+  const sectionMeta = {};
+  const sectionOrder = [];
+  React.Children.forEach(children, (sec) => {
+    if (!sec || sec.type !== DCSection) return;
+    const sid = sec.props.id ?? sec.props.title;
+    if (!sid) return;
+    sectionOrder.push(sid);
+    const persisted = state.sections[sid] || {};
+    const srcIds = [];
+    React.Children.forEach(sec.props.children, (ab) => {
+      if (!ab || ab.type !== DCArtboard) return;
+      const aid = ab.props.id ?? ab.props.label;
+      if (!aid) return;
+      registry[`${sid}/${aid}`] = { sectionId: sid, artboard: ab };
+      srcIds.push(aid);
+    });
+    const kept = (persisted.order || []).filter((k) => srcIds.includes(k));
+    sectionMeta[sid] = {
+      title: persisted.title ?? sec.props.title,
+      subtitle: sec.props.subtitle,
+      slotIds: [...kept, ...srcIds.filter((k) => !kept.includes(k))],
+    };
+  });
+
+  const api = React.useMemo(() => ({
+    state,
+    section: (id) => state.sections[id] || {},
+    patchSection: (id, p) => setState((s) => ({
+      ...s,
+      sections: { ...s.sections, [id]: { ...s.sections[id], ...(typeof p === 'function' ? p(s.sections[id] || {}) : p) } },
+    })),
+    setFocus: (slotId) => setState((s) => ({ ...s, focus: slotId })),
+  }), [state]);
+
+  React.useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') api.setFocus(null); };
+    const onPd = (e) => {
+      const ae = document.activeElement;
+      if (ae && ae.isContentEditable && !ae.contains(e.target)) ae.blur();
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPd, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPd, true);
+    };
+  }, [api]);
+
+  return (
+    <DCCtx.Provider value={api}>
+      <DCViewport minScale={minScale} maxScale={maxScale} style={style}>{ready && children}</DCViewport>
+      {state.focus && registry[state.focus] && (
+        <DCFocusOverlay entry={registry[state.focus]} sectionMeta={sectionMeta} sectionOrder={sectionOrder} />
+      )}
+    </DCCtx.Provider>
+  );
+}
+
+function DCViewport({ children, minScale = 0.1, maxScale = 8, style = {} }) {
+  const vpRef = React.useRef(null);
+  const worldRef = React.useRef(null);
+  const tf = React.useRef({ x: 0, y: 0, scale: 1 });
+
+  const apply = React.useCallback(() => {
+    const { x, y, scale } = tf.current;
+    const el = worldRef.current;
+    if (el) el.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+  }, []);
+
+  React.useEffect(() => {
+    const vp = vpRef.current;
+    if (!vp) return;
+
+    const zoomAt = (cx, cy, factor) => {
+      const r = vp.getBoundingClientRect();
+      const px = cx - r.left, py = cy - r.top;
+      const t = tf.current;
+      const next = Math.min(maxScale, Math.max(minScale, t.scale * factor));
+      const k = next / t.scale;
+      t.x = px - (px - t.x) * k;
+      t.y = py - (py - t.y) * k;
+      t.scale = next;
+      apply();
+    };
+
+    const isMouseWheel = (e) =>
+      e.deltaMode !== 0 ||
+      (e.deltaX === 0 && Number.isInteger(e.deltaY) && Math.abs(e.deltaY) >= 40);
+
+    const onWheel = (e) => {
+      e.preventDefault();
+      if (isGesturing) return;
+      if (e.ctrlKey) {
+        zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+      } else if (isMouseWheel(e)) {
+        zoomAt(e.clientX, e.clientY, Math.exp(-Math.sign(e.deltaY) * 0.18));
+      } else {
+        tf.current.x -= e.deltaX;
+        tf.current.y -= e.deltaY;
+        apply();
+      }
+    };
+
+    let gsBase = 1;
+    let isGesturing = false;
+    const onGestureStart = (e) => { e.preventDefault(); isGesturing = true; gsBase = tf.current.scale; };
+    const onGestureChange = (e) => {
+      e.preventDefault();
+      zoomAt(e.clientX, e.clientY, (gsBase * e.scale) / tf.current.scale);
+    };
+    const onGestureEnd = (e) => { e.preventDefault(); isGesturing = false; };
+
+    let drag = null;
+    const onPointerDown = (e) => {
+      const onBg = !e.target.closest('[data-dc-slot], .dc-editable');
+      if (!(e.button === 1 || (e.button === 0 && onBg))) return;
+      e.preventDefault();
+      vp.setPointerCapture(e.pointerId);
+      drag = { id: e.pointerId, lx: e.clientX, ly: e.clientY };
+      vp.style.cursor = 'grabbing';
+    };
+    const onPointerMove = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      tf.current.x += e.clientX - drag.lx;
+      tf.current.y += e.clientY - drag.ly;
+      drag.lx = e.clientX; drag.ly = e.clientY;
+      apply();
+    };
+    const onPointerUp = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      vp.releasePointerCapture(e.pointerId);
+      drag = null;
+      vp.style.cursor = '';
+    };
+
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    vp.addEventListener('gesturestart', onGestureStart, { passive: false });
+    vp.addEventListener('gesturechange', onGestureChange, { passive: false });
+    vp.addEventListener('gestureend', onGestureEnd, { passive: false });
+    vp.addEventListener('pointerdown', onPointerDown);
+    vp.addEventListener('pointermove', onPointerMove);
+    vp.addEventListener('pointerup', onPointerUp);
+    vp.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      vp.removeEventListener('wheel', onWheel);
+      vp.removeEventListener('gesturestart', onGestureStart);
+      vp.removeEventListener('gesturechange', onGestureChange);
+      vp.removeEventListener('gestureend', onGestureEnd);
+      vp.removeEventListener('pointerdown', onPointerDown);
+      vp.removeEventListener('pointermove', onPointerMove);
+      vp.removeEventListener('pointerup', onPointerUp);
+      vp.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [apply, minScale, maxScale]);
+
+  const gridSvg = `url("data:image/svg+xml,%3Csvg width='120' height='120' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M120 0H0v120' fill='none' stroke='${encodeURIComponent(DC.grid)}' stroke-width='1'/%3E%3C/svg%3E")`;
+  return (
+    <div
+      ref={vpRef}
+      className="design-canvas"
+      style={{
+        height: '100vh', width: '100vw',
+        background: DC.bg,
+        overflow: 'hidden',
+        overscrollBehavior: 'none',
+        touchAction: 'none',
+        position: 'relative',
+        fontFamily: DC.font,
+        boxSizing: 'border-box',
+        ...style,
+      }}
+    >
+      <div
+        ref={worldRef}
+        style={{
+          position: 'absolute', top: 0, left: 0,
+          transformOrigin: '0 0',
+          willChange: 'transform',
+          width: 'max-content', minWidth: '100%',
+          minHeight: '100%',
+          padding: '60px 0 80px',
+        }}
+      >
+        <div style={{ position: 'absolute', inset: -6000, backgroundImage: gridSvg, backgroundSize: '120px 120px', pointerEvents: 'none', zIndex: -1 }} />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function DCSection({ id, title, subtitle, children, gap = 48 }) {
+  const ctx = React.useContext(DCCtx);
+  const sid = id ?? title;
+  const all = React.Children.toArray(children);
+  const artboards = all.filter((c) => c && c.type === DCArtboard);
+  const rest = all.filter((c) => !(c && c.type === DCArtboard));
+  const srcOrder = artboards.map((a) => a.props.id ?? a.props.label);
+  const sec = (ctx && sid && ctx.section(sid)) || {};
+
+  const order = React.useMemo(() => {
+    const kept = (sec.order || []).filter((k) => srcOrder.includes(k));
+    return [...kept, ...srcOrder.filter((k) => !kept.includes(k))];
+  }, [sec.order, srcOrder.join('|')]);
+
+  const byId = Object.fromEntries(artboards.map((a) => [a.props.id ?? a.props.label, a]));
+
+  return (
+    <div data-dc-section={sid} style={{ marginBottom: 80, position: 'relative' }}>
+      <div style={{ padding: '0 60px 56px' }}>
+        <DCEditable tag="div" value={sec.title ?? title}
+          onChange={(v) => ctx && sid && ctx.patchSection(sid, { title: v })}
+          style={{ fontSize: 28, fontWeight: 600, color: DC.title, letterSpacing: -0.4, marginBottom: 6, display: 'inline-block' }} />
+        {subtitle && <div style={{ fontSize: 16, color: DC.subtitle }}>{subtitle}</div>}
+      </div>
+      <div style={{ display: 'flex', gap, padding: '0 60px', alignItems: 'flex-start', width: 'max-content' }}>
+        {order.map((k) => (
+          <DCArtboardFrame key={k} sectionId={sid} artboard={byId[k]} order={order}
+            label={(sec.labels || {})[k] ?? byId[k].props.label}
+            onRename={(v) => ctx && ctx.patchSection(sid, (x) => ({ labels: { ...x.labels, [k]: v } }))}
+            onReorder={(next) => ctx && ctx.patchSection(sid, { order: next })}
+            onFocus={() => ctx && ctx.setFocus(`${sid}/${k}`)} />
+        ))}
+      </div>
+      {rest}
+    </div>
+  );
+}
+
+function DCArtboard() { return null; }
+
+function DCArtboardFrame({ sectionId, artboard, label, order, onRename, onReorder, onFocus }) {
+  const { id: rawId, label: rawLabel, width = 260, height = 480, children, style = {} } = artboard.props;
+  const id = rawId ?? rawLabel;
+  const ref = React.useRef(null);
+
+  const onGripDown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const me = ref.current;
+    const scale = me.getBoundingClientRect().width / me.offsetWidth || 1;
+    const peers = Array.from(document.querySelectorAll(`[data-dc-section="${sectionId}"] [data-dc-slot]`));
+    const homes = peers.map((el) => ({ el, id: el.dataset.dcSlot, x: el.getBoundingClientRect().left }));
+    const slotXs = homes.map((h) => h.x);
+    const startIdx = order.indexOf(id);
+    const startX = e.clientX;
+    let liveOrder = order.slice();
+    me.classList.add('dc-dragging');
+
+    const layout = () => {
+      for (const h of homes) {
+        if (h.id === id) continue;
+        const slot = liveOrder.indexOf(h.id);
+        h.el.style.transform = `translateX(${(slotXs[slot] - h.x) / scale}px)`;
+      }
+    };
+
+    const move = (ev) => {
+      const dx = ev.clientX - startX;
+      me.style.transform = `translateX(${dx / scale}px)`;
+      const cur = homes[startIdx].x + dx;
+      let nearest = 0, best = Infinity;
+      for (let i = 0; i < slotXs.length; i++) {
+        const d = Math.abs(slotXs[i] - cur);
+        if (d < best) { best = d; nearest = i; }
+      }
+      if (liveOrder.indexOf(id) !== nearest) {
+        liveOrder = order.filter((k) => k !== id);
+        liveOrder.splice(nearest, 0, id);
+        layout();
+      }
+    };
+
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      const finalSlot = liveOrder.indexOf(id);
+      me.classList.remove('dc-dragging');
+      me.style.transform = `translateX(${(slotXs[finalSlot] - homes[startIdx].x) / scale}px)`;
+      setTimeout(() => {
+        for (const h of homes) { h.el.style.transition = 'none'; h.el.style.transform = ''; }
+        if (liveOrder.join('|') !== order.join('|')) onReorder(liveOrder);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          for (const h of homes) h.el.style.transition = '';
+        }));
+      }, 180);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  };
+
+  return (
+    <div ref={ref} data-dc-slot={id} style={{ position: 'relative', flexShrink: 0 }}>
+      <div className="dc-labelrow" style={{ position: 'absolute', bottom: '100%', left: -4, marginBottom: 4, color: DC.label }}>
+        <div className="dc-grip" onPointerDown={onGripDown} title="Drag to reorder">
+          <svg width="9" height="13" viewBox="0 0 9 13" fill="currentColor"><circle cx="2" cy="2" r="1.1"/><circle cx="7" cy="2" r="1.1"/><circle cx="2" cy="6.5" r="1.1"/><circle cx="7" cy="6.5" r="1.1"/><circle cx="2" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg>
+        </div>
+        <div className="dc-labeltext" onClick={onFocus} title="Click to focus">
+          <DCEditable value={label} onChange={onRename} onClick={(e) => e.stopPropagation()}
+            style={{ fontSize: 15, fontWeight: 500, color: DC.label, lineHeight: 1 }} />
+        </div>
+      </div>
+      <button className="dc-expand" onClick={onFocus} onPointerDown={(e) => e.stopPropagation()} title="Focus">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M7 1h4v4M5 11H1V7M11 1L7.5 4.5M1 11l3.5-3.5"/></svg>
+      </button>
+      <div className="dc-card"
+        style={{ borderRadius: 2, boxShadow: '0 1px 3px rgba(0,0,0,.08),0 4px 16px rgba(0,0,0,.06)', overflow: 'hidden', width, height, background: '#fff', ...style }}>
+        {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb', fontSize: 13, fontFamily: DC.font }}>{id}</div>}
+      </div>
+    </div>
+  );
+}
+
+function DCEditable({ value, onChange, style, tag = 'span', onClick }) {
+  const T = tag;
+  return (
+    <T className="dc-editable" contentEditable suppressContentEditableWarning
+      onClick={onClick}
+      onPointerDown={(e) => e.stopPropagation()}
+      onBlur={(e) => onChange && onChange(e.currentTarget.textContent)}
+      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur(); } }}
+      style={style}>{value}</T>
+  );
+}
+
+function DCFocusOverlay({ entry, sectionMeta, sectionOrder }) {
+  const ctx = React.useContext(DCCtx);
+  const { sectionId, artboard } = entry;
+  const sec = ctx.section(sectionId);
+  const meta = sectionMeta[sectionId];
+  const peers = meta.slotIds;
+  const aid = artboard.props.id ?? artboard.props.label;
+  const idx = peers.indexOf(aid);
+  const secIdx = sectionOrder.indexOf(sectionId);
+
+  const go = (d) => { const n = peers[(idx + d + peers.length) % peers.length]; if (n) ctx.setFocus(`${sectionId}/${n}`); };
+  const goSection = (d) => {
+    const ns = sectionOrder[(secIdx + d + sectionOrder.length) % sectionOrder.length];
+    const first = sectionMeta[ns] && sectionMeta[ns].slotIds[0];
+    if (first) ctx.setFocus(`${ns}/${first}`);
+  };
+
+  React.useEffect(() => {
+    const k = (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      if (e.key === 'ArrowUp') { e.preventDefault(); goSection(-1); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); goSection(1); }
+    };
+    document.addEventListener('keydown', k);
+    return () => document.removeEventListener('keydown', k);
+  });
+
+  const { width = 260, height = 480, children } = artboard.props;
+  const [vp, setVp] = React.useState({ w: window.innerWidth, h: window.innerHeight });
+  React.useEffect(() => { const r = () => setVp({ w: window.innerWidth, h: window.innerHeight }); window.addEventListener('resize', r); return () => window.removeEventListener('resize', r); }, []);
+  const scale = Math.max(0.1, Math.min((vp.w - 200) / width, (vp.h - 260) / height, 2));
+
+  const [ddOpen, setDd] = React.useState(false);
+  const Arrow = ({ dir, onClick }) => (
+    <button onClick={(e) => { e.stopPropagation(); onClick(); }}
+      style={{ position: 'absolute', top: '50%', [dir]: 28, transform: 'translateY(-50%)',
+        border: 'none', background: 'rgba(255,255,255,.08)', color: 'rgba(255,255,255,.9)',
+        width: 44, height: 44, borderRadius: 22, fontSize: 18, cursor: 'pointer',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'background .15s' }}
+      onMouseEnter={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.18)')}
+      onMouseLeave={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.08)')}>
+      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <path d={dir === 'left' ? 'M11 3L5 9l6 6' : 'M7 3l6 6-6 6'} /></svg>
+    </button>
+  );
+
+  return ReactDOM.createPortal(
+    <div onClick={() => ctx.setFocus(null)}
+      onWheel={(e) => e.preventDefault()}
+      style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'rgba(24,20,16,.6)', backdropFilter: 'blur(14px)',
+        fontFamily: DC.font, color: '#fff' }}>
+
+      <div onClick={(e) => e.stopPropagation()}
+        style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 72, display: 'flex', alignItems: 'flex-start', padding: '16px 20px 0', gap: 16 }}>
+        <div style={{ position: 'relative' }}>
+          <button onClick={() => setDd((o) => !o)}
+            style={{ border: 'none', background: 'transparent', color: '#fff', cursor: 'pointer', padding: '6px 8px',
+              borderRadius: 6, textAlign: 'left', fontFamily: 'inherit' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 18, fontWeight: 600, letterSpacing: -0.3 }}>{meta.title}</span>
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" style={{ opacity: .7 }}><path d="M2 4l3.5 3.5L9 4"/></svg>
+            </span>
+            {meta.subtitle && <span style={{ display: 'block', fontSize: 13, opacity: .6, fontWeight: 400, marginTop: 2 }}>{meta.subtitle}</span>}
+          </button>
+          {ddOpen && (
+            <div style={{ position: 'absolute', top: '100%', left: 0, marginTop: 4, background: '#2a251f', borderRadius: 8,
+              boxShadow: '0 8px 32px rgba(0,0,0,.4)', padding: 4, minWidth: 200, zIndex: 10 }}>
+              {sectionOrder.map((sid) => (
+                <button key={sid} onClick={() => { setDd(false); const f = sectionMeta[sid].slotIds[0]; if (f) ctx.setFocus(`${sid}/${f}`); }}
+                  style={{ display: 'block', width: '100%', textAlign: 'left', border: 'none', cursor: 'pointer',
+                    background: sid === sectionId ? 'rgba(255,255,255,.1)' : 'transparent', color: '#fff',
+                    padding: '8px 12px', borderRadius: 5, fontSize: 14, fontWeight: sid === sectionId ? 600 : 400, fontFamily: 'inherit' }}>
+                  {sectionMeta[sid].title}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div style={{ flex: 1 }} />
+        <button onClick={() => ctx.setFocus(null)}
+          onMouseEnter={(e) => (e.currentTarget.style.background = 'rgba(255,255,255,.12)')}
+          onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+          style={{ border: 'none', background: 'transparent', color: 'rgba(255,255,255,.7)', width: 32, height: 32,
+            borderRadius: 16, fontSize: 20, cursor: 'pointer', lineHeight: 1, transition: 'background .12s' }}>×</button>
+      </div>
+
+      <div
+        style={{ position: 'absolute', top: 64, bottom: 56, left: 100, right: 100, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
+        <div onClick={(e) => e.stopPropagation()} style={{ width: width * scale, height: height * scale, position: 'relative' }}>
+          <div style={{ width, height, transform: `scale(${scale})`, transformOrigin: 'top left', background: '#fff', borderRadius: 2, overflow: 'hidden',
+            boxShadow: '0 20px 80px rgba(0,0,0,.4)' }}>
+            {children || <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#bbb' }}>{aid}</div>}
+          </div>
+        </div>
+        <div onClick={(e) => e.stopPropagation()} style={{ fontSize: 14, fontWeight: 500, opacity: .85, textAlign: 'center' }}>
+          {(sec.labels || {})[aid] ?? artboard.props.label}
+          <span style={{ opacity: .5, marginLeft: 10, fontVariantNumeric: 'tabular-nums' }}>{idx + 1} / {peers.length}</span>
+        </div>
+      </div>
+
+      <Arrow dir="left" onClick={() => go(-1)} />
+      <Arrow dir="right" onClick={() => go(1)} />
+
+      <div onClick={(e) => e.stopPropagation()}
+        style={{ position: 'absolute', bottom: 20, left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: 8 }}>
+        {peers.map((p, i) => (
+          <button key={p} onClick={() => ctx.setFocus(`${sectionId}/${p}`)}
+            style={{ border: 'none', padding: 0, cursor: 'pointer', width: 6, height: 6, borderRadius: 3,
+              background: i === idx ? '#fff' : 'rgba(255,255,255,.3)' }} />
+        ))}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function DCPostIt({ children, top, left, right, bottom, rotate = -2, width = 180 }) {
+  return (
+    <div style={{
+      position: 'absolute', top, left, right, bottom, width,
+      background: DC.postitBg, padding: '14px 16px',
+      fontFamily: '"Comic Sans MS", "Marker Felt", "Segoe Print", cursive',
+      fontSize: 14, lineHeight: 1.4, color: DC.postitText,
+      boxShadow: '0 2px 8px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.08)',
+      transform: `rotate(${rotate}deg)`,
+      zIndex: 5,
+    }}>{children}</div>
+  );
+}
+
+// ============================================================
+// diagram-01-system.jsx — FIG.01 全体構造と思想
+// ============================================================
+
+const SystemDiagram = () => {
+  const ink = 'oklch(0.22 0.01 250)';
+  const inkSoft = 'oklch(0.45 0.01 250)';
+  const inkFaint = 'oklch(0.65 0.008 250)';
+  const paper = 'oklch(0.98 0.005 85)';
+  const paperWarm = 'oklch(0.955 0.008 80)';
+  const paperCool = 'oklch(0.96 0.006 230)';
+  const rule = 'oklch(0.85 0.006 250)';
+  const ruleDark = 'oklch(0.72 0.008 250)';
+  const vermilion = 'oklch(0.58 0.14 35)';
+  const vermilionSoft = 'oklch(0.94 0.04 35)';
+  const indigo = 'oklch(0.5 0.09 240)';
+  const indigoSoft = 'oklch(0.94 0.025 240)';
+
+  const mono = "'JetBrains Mono', 'SF Mono', ui-monospace, monospace";
+  const jp = "'Noto Sans JP', 'Hiragino Kaku Gothic ProN', sans-serif";
+  const jpSerif = "'Noto Serif JP', 'Hiragino Mincho ProN', serif";
+
+  const Tag = ({ children, color = ink, bg = 'transparent', border = rule }) => (
+    <span style={{
+      fontFamily: mono, fontSize: 9, letterSpacing: 0.8, textTransform: 'uppercase',
+      color, background: bg, padding: '2px 6px', border: `1px solid ${border}`,
+      whiteSpace: 'nowrap',
+    }}>{children}</span>
+  );
+
+  const ManualMarker = () => (
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', gap: 4,
+      fontFamily: mono, fontSize: 8, color: vermilion, letterSpacing: 0.6,
+    }}>
+      <span style={{ width: 6, height: 6, borderRadius: '50%', background: vermilion, display: 'inline-block' }} />
+      手動
+    </span>
+  );
+
+  const AutoMarker = () => (
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', gap: 4,
+      fontFamily: mono, fontSize: 8, color: indigo, letterSpacing: 0.6,
+    }}>
+      <span style={{ width: 6, height: 2, background: indigo, display: 'inline-block' }} />
+      半自動
+    </span>
+  );
+
+  const Card = ({ title, subtitle, items, kind = 'default', children, style = {} }) => {
+    const bg = kind === 'warm' ? paperWarm : kind === 'cool' ? paperCool : kind === 'accent' ? vermilionSoft : '#fff';
+    const borderColor = kind === 'accent' ? vermilion : rule;
+    return (
+      <div style={{
+        background: bg, border: `1px solid ${borderColor}`,
+        padding: '14px 16px', fontFamily: jp, color: ink,
+        ...style,
+      }}>
+        {title && (
+          <div style={{ fontSize: 14, fontWeight: 600, letterSpacing: 0.3, marginBottom: subtitle ? 2 : 8 }}>
+            {title}
+          </div>
+        )}
+        {subtitle && (
+          <div style={{ fontSize: 10.5, color: inkSoft, marginBottom: 10, lineHeight: 1.5 }}>
+            {subtitle}
+          </div>
+        )}
+        {items && items.map((it, i) => (
+          <div key={i} style={{
+            fontSize: 11, color: inkSoft, lineHeight: 1.6,
+            paddingLeft: 10, position: 'relative',
+          }}>
+            <span style={{ position: 'absolute', left: 0, top: 8, width: 4, height: 1, background: ruleDark }} />
+            {it}
+          </div>
+        ))}
+        {children}
+      </div>
+    );
+  };
+
+  return (
+    <div style={{
+      width: 1600, minHeight: 1820,
+      background: paper, fontFamily: jp, color: ink,
+      position: 'relative', padding: '56px 72px',
+      boxSizing: 'border-box',
+    }}>
+      {/* Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 40, borderBottom: `1px solid ${ink}`, paddingBottom: 18 }}>
+        <div>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 2, color: inkSoft, marginBottom: 6 }}>
+            FIG. 01 ／ SYSTEM OVERVIEW
+          </div>
+          <div style={{ fontFamily: jpSerif, fontSize: 32, fontWeight: 500, letterSpacing: 1, lineHeight: 1.2 }}>
+            システム運用の全体構造
+          </div>
+          <div style={{ fontSize: 12, color: inkSoft, marginTop: 6, letterSpacing: 0.5 }}>
+            ―― 思想が運用に落ちるまでの位置関係
+          </div>
+        </div>
+        <div style={{ textAlign: 'right', fontFamily: mono, fontSize: 10, color: inkSoft, lineHeight: 1.8 }}>
+          <div>rev. 2026.04</div>
+          <div>scale: 1 : 1</div>
+        </div>
+      </div>
+
+      {/* Legend */}
+      <div style={{
+        display: 'flex', gap: 28, alignItems: 'center',
+        border: `1px solid ${rule}`, padding: '10px 16px', marginBottom: 32,
+        background: '#fff',
+      }}>
+        <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1.2, color: inkSoft }}>LEGEND</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+          <svg width="32" height="8"><line x1="0" y1="4" x2="32" y2="4" stroke={ink} strokeWidth="1.4"/></svg>
+          実線 ／ 主フロー
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+          <svg width="32" height="8"><line x1="0" y1="4" x2="32" y2="4" stroke={ink} strokeWidth="1.4" strokeDasharray="5 3"/></svg>
+          破線 ／ 還流 (feedback)
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+          <svg width="32" height="8"><line x1="0" y1="4" x2="32" y2="4" stroke={inkSoft} strokeWidth="1.2" strokeDasharray="1.5 3"/></svg>
+          点線 ／ 任意経路
+        </div>
+        <div style={{ width: 1, height: 18, background: rule }} />
+        <ManualMarker />
+        <AutoMarker />
+        <div style={{ marginLeft: 'auto', fontFamily: mono, fontSize: 9, color: inkFaint, letterSpacing: 1 }}>
+          INPUT → CORE → LANE → LEDGER → LOOP
+        </div>
+      </div>
+
+      {/* LAYER A */}
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginRight: 12 }}>A</div>
+        <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>情報の入口</div>
+        <div style={{ flex: 1, height: 1, background: rule }} />
+        <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>INPUTS</div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 20, marginBottom: 44 }}>
+        <Card kind="warm"
+          title="Claude Codeへの会話"
+          subtitle="コード文脈・実装の相談・差分の検討。実務基盤に直結する入口。"
+          items={['実装寄りの問い', '既存資産の延長', '短いターン']}
+        >
+          <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <Tag>dev · chat</Tag>
+          </div>
+        </Card>
+
+        <Card kind="warm"
+          title="受信箱への投げ込み"
+          subtitle="素材・依頼・メモ。まだレーン判定されていない未分類の入口。"
+          items={['雑多な依頼', 'スクリーンショット', '外部からの素材']}
+        >
+          <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <Tag>inbox · raw</Tag>
+          </div>
+        </Card>
+
+        <Card kind="accent"
+          title="Claude Design を使うデザイン制作"
+          subtitle="デザイン制作の共通入口。即出力／資産化いずれもここから入る。"
+          items={['共通の一次受付', 'レーン分岐の起点', '成果物の初期生成']}
+        >
+          <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <Tag color={vermilion} border={vermilion}>design · entry</Tag>
+          </div>
+        </Card>
+      </div>
+
+      {/* LAYER B */}
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginRight: 12 }}>B</div>
+        <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>基盤の大枠</div>
+        <div style={{ flex: 1, height: 1, background: rule }} />
+        <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>CORE ／ CONNECTOR</div>
+      </div>
+
+      <div style={{
+        display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24,
+        border: `1px solid ${ink}`, padding: 24, background: '#fff', marginBottom: 18,
+        position: 'relative',
+      }}>
+        {[['top', 'left'], ['top', 'right'], ['bottom', 'left'], ['bottom', 'right']].map(([v, h], i) => (
+          <div key={i} style={{
+            position: 'absolute', [v]: -1, [h]: -1, width: 10, height: 10,
+            borderTop: v === 'top' ? `2px solid ${ink}` : 'none',
+            borderBottom: v === 'bottom' ? `2px solid ${ink}` : 'none',
+            borderLeft: h === 'left' ? `2px solid ${ink}` : 'none',
+            borderRight: h === 'right' ? `2px solid ${ink}` : 'none',
+          }} />
+        ))}
+
+        <div>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: inkSoft, marginBottom: 8 }}>KNOWLEDGE · 思考と知見の蓄積</div>
+          <div style={{ fontFamily: jpSerif, fontSize: 22, fontWeight: 500, marginBottom: 10 }}>ナレッジ基盤</div>
+          <div style={{ fontSize: 11.5, color: inkSoft, lineHeight: 1.7, marginBottom: 14 }}>
+            判断・原則・部隊ルール・過去の学びが正本として残る層。<br/>
+            実務には直接出力しないが、レーン判定と還流の基準になる。
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <Tag>KnowledgeSystem</Tag>
+            <Tag>squads</Tag>
+            <Tag>design_library</Tag>
+          </div>
+        </div>
+
+        <div style={{ borderLeft: `1px solid ${rule}`, paddingLeft: 24 }}>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: inkSoft, marginBottom: 8 }}>OPERATIONS · 実務の生成と納品</div>
+          <div style={{ fontFamily: jpSerif, fontSize: 22, fontWeight: 500, marginBottom: 10 }}>実務基盤</div>
+          <div style={{ fontSize: 11.5, color: inkSoft, lineHeight: 1.7, marginBottom: 14 }}>
+            案件ごとの制作・出力・手渡しが走る層。<br/>
+            成果物の速度と個別最適を担う、現場のレイヤー。
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <Tag>即出力レーン</Tag>
+            <Tag>資産化レーン</Tag>
+          </div>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 18, marginBottom: 44 }}>
+        <div style={{
+          border: `1px dashed ${ruleDark}`, padding: '12px 16px', background: paperCool,
+          display: 'flex', alignItems: 'center', gap: 14,
+        }}>
+          <div style={{
+            width: 28, height: 28, border: `1px solid ${ink}`, display: 'flex',
+            alignItems: 'center', justifyContent: 'center', fontFamily: mono, fontSize: 10, color: ink,
+          }}>◎</div>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>中枢</div>
+            <div style={{ fontSize: 10.5, color: inkSoft, lineHeight: 1.5 }}>正本管理・意思決定の拠り所。判断に迷ったら戻る場所。</div>
+          </div>
+        </div>
+        <div style={{
+          border: `1px dashed ${ruleDark}`, padding: '12px 16px', background: paperCool,
+          display: 'flex', alignItems: 'center', gap: 14,
+        }}>
+          <div style={{
+            width: 28, height: 28, border: `1px solid ${ink}`, display: 'flex',
+            alignItems: 'center', justifyContent: 'center', fontFamily: mono, fontSize: 10, color: ink,
+          }}>⇆</div>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 2 }}>接続層</div>
+            <div style={{ fontSize: 10.5, color: inkSoft, lineHeight: 1.5 }}>受け渡し・還流の交通路。基盤どうしをつなぐ薄い結合。</div>
+          </div>
+        </div>
+      </div>
+
+      {/* LAYER C */}
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginRight: 12 }}>C</div>
+        <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>デザイン基盤の二系統</div>
+        <div style={{ flex: 1, height: 1, background: rule }} />
+        <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>LANES</div>
+      </div>
+
+      <div style={{
+        border: `2px solid ${vermilion}`, background: vermilionSoft,
+        padding: '14px 20px', marginBottom: 18,
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+          <div style={{
+            width: 34, height: 34, border: `1.5px solid ${vermilion}`, borderRadius: '50%',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontFamily: mono, fontSize: 14, color: vermilion, fontWeight: 600,
+          }}>CD</div>
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 600, letterSpacing: 0.3 }}>Claude Design ／ デザイン制作の共通入口</div>
+            <div style={{ fontSize: 10.5, color: inkSoft, marginTop: 2 }}>
+              ここから下流が「速く出す」か「育てる」かに分岐する
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <ManualMarker />
+          <span style={{ fontSize: 10.5, color: vermilion, fontFamily: mono, letterSpacing: 0.6 }}>レーン判定</span>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, marginBottom: 44, position: 'relative' }}>
+        {/* 即出力レーン */}
+        <div style={{ border: `1px solid ${rule}`, background: '#fff' }}>
+          <div style={{
+            padding: '12px 16px', borderBottom: `1px solid ${rule}`, background: paperWarm,
+            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          }}>
+            <div>
+              <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1.4, color: inkSoft }}>LANE · I</div>
+              <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>即出力デザインレーン</div>
+            </div>
+            <div style={{ fontFamily: mono, fontSize: 10, color: vermilion, letterSpacing: 0.8 }}>速度優先</div>
+          </div>
+          <div style={{ padding: '14px 16px' }}>
+            <div style={{ fontSize: 11, color: inkSoft, lineHeight: 1.7, marginBottom: 12 }}>
+              一回きりの価値を速く届ける。<br/>
+              GitHub や Claude Code は必須ではない。
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 14 }}>
+              {['プレゼン', '単発資料', '単発スライド', '単発ビジュアル'].map(x => (
+                <div key={x} style={{
+                  fontSize: 11, padding: '6px 10px', border: `1px solid ${rule}`,
+                  fontFamily: jp, letterSpacing: 0.3, background: paper,
+                }}>{x}</div>
+              ))}
+            </div>
+            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1, color: inkFaint, marginBottom: 6 }}>FLOW</div>
+            <div style={{ fontSize: 11, color: ink, lineHeight: 1.7 }}>
+              Claude Design → 納品 → 経験値の還流
+            </div>
+          </div>
+        </div>
+
+        {/* 資産化レーン */}
+        <div style={{ border: `1px solid ${ink}`, background: '#fff' }}>
+          <div style={{
+            padding: '12px 16px', borderBottom: `1px solid ${ink}`, background: paperCool,
+            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          }}>
+            <div>
+              <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1.4, color: inkSoft }}>LANE · II</div>
+              <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>資産化デザインレーン</div>
+            </div>
+            <div style={{ fontFamily: mono, fontSize: 10, color: indigo, letterSpacing: 0.8 }}>再利用・継続改善</div>
+          </div>
+          <div style={{ padding: '14px 16px' }}>
+            <div style={{ fontSize: 11, color: inkSoft, lineHeight: 1.7, marginBottom: 12 }}>
+              育てる仕事。差分・再利用・ブランド表現の型を残す。<br/>
+              必要に応じて handoff → Claude Code → GitHub。
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 14 }}>
+              {['Webサイト改修', 'LP', 'UI', '再利用チラシ', '資料テンプレ', 'ブランド表現の型'].map(x => (
+                <div key={x} style={{
+                  fontSize: 11, padding: '6px 10px', border: `1px solid ${rule}`,
+                  fontFamily: jp, letterSpacing: 0.3, background: paper,
+                }}>{x}</div>
+              ))}
+            </div>
+            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1, color: inkFaint, marginBottom: 6 }}>FLOW</div>
+            <div style={{ fontSize: 11, color: ink, lineHeight: 1.7 }}>
+              Claude Design → <span style={{ color: vermilion, fontFamily: mono, fontSize: 10 }}>[handoff]</span> → Claude Code → GitHub管理案件
+            </div>
+          </div>
+        </div>
+
+        {/* GitHub ledger */}
+        <div style={{ gridColumn: '2', marginTop: 4 }}>
+          <div style={{
+            border: `1px dashed ${ink}`, background: paperCool, padding: '12px 16px',
+            display: 'flex', gap: 14, alignItems: 'flex-start',
+          }}>
+            <div style={{
+              width: 30, height: 30, border: `1px solid ${ink}`, display: 'flex',
+              alignItems: 'center', justifyContent: 'center', fontFamily: mono, fontSize: 11, flexShrink: 0,
+            }}>GH</div>
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 3 }}>GitHub ／ 育てる案件の保管庫</div>
+              <div style={{ fontSize: 10.5, color: inkSoft, lineHeight: 1.55 }}>
+                すべての通り道ではない。<br/>
+                継続改善・差分管理・実装連携が必要なものだけが入る。<br/>
+                <span style={{ color: vermilion, fontFamily: mono, fontSize: 9, letterSpacing: 0.6 }}>※ GitHub の有無で制作物の価値を分けない</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* LAYER D */}
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginRight: 12 }}>D</div>
+        <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>作業終了後の還流</div>
+        <div style={{ flex: 1, height: 1, background: rule }} />
+        <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>FEEDBACK LOOP</div>
+      </div>
+
+      <div style={{
+        border: `1px solid ${rule}`, background: '#fff', padding: 24,
+        display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr', gap: 28,
+      }}>
+        <div>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginBottom: 8 }}>WHAT TO COLLECT</div>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>作業後に残す知見</div>
+          {[
+            '良かった点 ／ 弱かった点',
+            '再利用できる構成・レイアウト・見出し設計',
+            '今後の部隊ルールに加えるべき観点',
+            '次回避けるべき失敗',
+          ].map((x, i) => (
+            <div key={i} style={{
+              fontSize: 11, color: inkSoft, lineHeight: 1.6,
+              paddingLeft: 14, position: 'relative', marginBottom: 4,
+            }}>
+              <span style={{
+                position: 'absolute', left: 0, top: 3, fontFamily: mono, fontSize: 9, color: vermilion,
+              }}>0{i + 1}</span>
+              {x}
+            </div>
+          ))}
+          <div style={{ marginTop: 14 }}>
+            <ManualMarker /><span style={{ fontSize: 10, color: inkSoft, marginLeft: 8 }}>知見の選別は手動判断</span>
+          </div>
+        </div>
+
+        <div style={{ borderLeft: `1px solid ${rule}`, paddingLeft: 28 }}>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: indigo, marginBottom: 8 }}>WHERE IT GOES</div>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>還流先</div>
+          {[
+            { k: 'design_library', v: 'デザインの型・部品' },
+            { k: 'squads', v: '部隊ルール・運用観点' },
+            { k: 'KnowledgeSystem', v: '思想・原則・意思決定' },
+          ].map((x, i) => (
+            <div key={i} style={{ marginBottom: 10 }}>
+              <div style={{ fontFamily: mono, fontSize: 11, color: indigo, letterSpacing: 0.5 }}>{x.k}</div>
+              <div style={{ fontSize: 10.5, color: inkSoft, marginTop: 1 }}>{x.v}</div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ borderLeft: `1px solid ${rule}`, paddingLeft: 28 }}>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: ink, marginBottom: 8 }}>WHY IT MATTERS</div>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>還流の効き先</div>
+          <div style={{ fontSize: 11, color: inkSoft, lineHeight: 1.7 }}>
+            蓄積された知見は <span style={{ color: ink, fontWeight: 600 }}>Claude Design を使わない</span><br/>
+            Claude Code 制作にも効く。<br/><br/>
+            良い制作物を一回きりで終わらせず、<br/>
+            経験値として部隊と実務システム全体の<br/>
+            質を上げていく。
+          </div>
+        </div>
+      </div>
+
+      {/* Philosophy footer */}
+      <div style={{
+        marginTop: 40, borderTop: `1px solid ${ink}`, paddingTop: 18,
+        display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 24,
+      }}>
+        {[
+          { k: '目的適合', v: '目的・読み手・ほしい成果物に合わせる' },
+          { k: '再利用価値', v: '速く出すか、育てるかを意識的に分ける' },
+          { k: '本人性', v: 'GitHub の有無で制作物の価値を分けない' },
+        ].map((x, i) => (
+          <div key={i}>
+            <div style={{ fontFamily: jpSerif, fontSize: 18, fontWeight: 500, letterSpacing: 1, marginBottom: 4 }}>
+              {x.k}
+            </div>
+            <div style={{ fontSize: 11, color: inkSoft, lineHeight: 1.6 }}>{x.v}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{
+        marginTop: 20, display: 'flex', justifyContent: 'space-between',
+        fontFamily: mono, fontSize: 9, color: inkFaint, letterSpacing: 1.2,
+      }}>
+        <span>FIG. 01 — SYSTEM OVERVIEW</span>
+        <span>SEE FIG. 02 → 案件開始時の判断フロー</span>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================
+// diagram-02-decision.jsx — FIG.02 案件開始時の判断フロー
+// ============================================================
+
+const DecisionDiagram = () => {
+  const ink = 'oklch(0.22 0.01 250)';
+  const inkSoft = 'oklch(0.45 0.01 250)';
+  const inkFaint = 'oklch(0.65 0.008 250)';
+  const paper = 'oklch(0.98 0.005 85)';
+  const paperWarm = 'oklch(0.955 0.008 80)';
+  const paperCool = 'oklch(0.96 0.006 230)';
+  const rule = 'oklch(0.85 0.006 250)';
+  const ruleDark = 'oklch(0.72 0.008 250)';
+  const vermilion = 'oklch(0.58 0.14 35)';
+  const vermilionSoft = 'oklch(0.94 0.04 35)';
+  const indigo = 'oklch(0.5 0.09 240)';
+  const indigoSoft = 'oklch(0.94 0.025 240)';
+
+  const mono = "'JetBrains Mono', 'SF Mono', ui-monospace, monospace";
+  const jp = "'Noto Sans JP', 'Hiragino Kaku Gothic ProN', sans-serif";
+  const jpSerif = "'Noto Serif JP', 'Hiragino Mincho ProN', serif";
+
+  const Decision = ({ num, question, style = {} }) => (
+    <div style={{
+      border: `1.5px solid ${vermilion}`, background: vermilionSoft,
+      padding: '10px 14px',
+      fontFamily: jp, color: ink, position: 'relative',
+      ...style,
+    }}>
+      <div style={{
+        position: 'absolute', top: -9, left: 10,
+        fontFamily: mono, fontSize: 9, letterSpacing: 1.2, color: vermilion,
+        background: vermilionSoft, padding: '0 6px',
+      }}>Q{num} · 手動判断</div>
+      <div style={{ fontSize: 12.5, fontWeight: 600, lineHeight: 1.5, marginTop: 2 }}>
+        {question}
+      </div>
+    </div>
+  );
+
+  const Action = ({ label, tag, kind = 'default', note, style = {} }) => {
+    const bg = kind === 'auto' ? paperCool : kind === 'terminal' ? paperWarm : '#fff';
+    const border = kind === 'auto' ? indigo : rule;
+    return (
+      <div style={{
+        border: `1px solid ${border}`, background: bg,
+        padding: '10px 14px', fontFamily: jp,
+        ...style,
+      }}>
+        {tag && (
+          <div style={{
+            fontFamily: mono, fontSize: 9, color: kind === 'auto' ? indigo : inkSoft,
+            letterSpacing: 1.2, marginBottom: 3,
+          }}>{tag}</div>
+        )}
+        <div style={{ fontSize: 12, fontWeight: 500, color: ink, lineHeight: 1.5 }}>{label}</div>
+        {note && <div style={{ fontSize: 10, color: inkSoft, marginTop: 4, lineHeight: 1.5 }}>{note}</div>}
+      </div>
+    );
+  };
+
+  return (
+    <div style={{
+      width: 1600, minHeight: 1820,
+      background: paper, fontFamily: jp, color: ink,
+      position: 'relative', padding: '56px 72px',
+      boxSizing: 'border-box',
+    }}>
+      {/* Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 40, borderBottom: `1px solid ${ink}`, paddingBottom: 18 }}>
+        <div>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 2, color: inkSoft, marginBottom: 6 }}>
+            FIG. 02 ／ DECISION FLOW
+          </div>
+          <div style={{ fontFamily: jpSerif, fontSize: 32, fontWeight: 500, letterSpacing: 1, lineHeight: 1.2 }}>
+            案件開始時の判断フロー
+          </div>
+          <div style={{ fontSize: 12, color: inkSoft, marginTop: 6, letterSpacing: 0.5 }}>
+            ―― 手動判断が入る場面をすべて見える化する
+          </div>
+        </div>
+        <div style={{ textAlign: 'right', fontFamily: mono, fontSize: 10, color: inkSoft, lineHeight: 1.8 }}>
+          <div>rev. 2026.04</div>
+          <div>path · 8 decisions</div>
+        </div>
+      </div>
+
+      {/* 0 · 案件受付時の確認 */}
+      <div style={{
+        border: `1px solid ${ink}`, background: '#fff', padding: '16px 20px', marginBottom: 32,
+      }}>
+        <div style={{
+          display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 12,
+        }}>
+          <div style={{ fontFamily: jpSerif, fontSize: 16, fontWeight: 500 }}>
+            0 · 案件受付時の確認
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontFamily: mono, fontSize: 9, color: vermilion, letterSpacing: 0.8 }}>
+            <span style={{ width: 6, height: 6, borderRadius: '50%', background: vermilion }} />
+            ALL MANUAL
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14 }}>
+          {[
+            { k: '目的', v: 'なぜこの制作物が要るのか' },
+            { k: '読み手', v: '誰が見るのか' },
+            { k: 'ほしい成果物', v: '出力形式・粒度' },
+            { k: '注意点', v: '触れてはいけないこと' },
+          ].map((x, i) => (
+            <div key={i} style={{ paddingLeft: 12, borderLeft: `2px solid ${vermilion}` }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600 }}>{x.k}</div>
+              <div style={{ fontSize: 10.5, color: inkSoft, marginTop: 3, lineHeight: 1.5 }}>{x.v}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Q1 */}
+      <div style={{ display: 'flex', gap: 16, alignItems: 'center', marginBottom: 20 }}>
+        <Decision num={1} question="これは実務案件か、ナレッジ案件か？" style={{ width: 340 }} />
+        <div style={{ flex: 1, display: 'flex', gap: 12 }}>
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8 }}>ナレッジ →</div>
+            <Action label="KnowledgeSystem へ直行" tag="knowledge" kind="terminal" note="実務出力は不要。思想・原則として残す。" style={{ flex: 1 }} />
+          </div>
+        </div>
+      </div>
+
+      <div style={{ marginLeft: 170, marginBottom: 10, width: 2, height: 28, background: ink }} />
+      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1, color: inkSoft, marginLeft: 145, marginBottom: 4 }}>実務 ↓</div>
+
+      {/* Q2 */}
+      <div style={{ display: 'flex', gap: 16, alignItems: 'center', marginBottom: 20 }}>
+        <Decision num={2} question="デザイン案件かどうか？" style={{ width: 340 }} />
+        <div style={{ flex: 1, display: 'flex', gap: 12 }}>
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8 }}>NO →</div>
+            <Action label="Claude Code のみで進める" tag="non-design" note="実装中心。デザイン入口はスキップ。会話から直接実務基盤へ。" style={{ flex: 1 }} />
+          </div>
+        </div>
+      </div>
+
+      <div style={{ marginLeft: 170, marginBottom: 10, width: 2, height: 28, background: ink }} />
+      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1, color: inkSoft, marginLeft: 145, marginBottom: 4 }}>YES ↓</div>
+
+      {/* Q3 — レーン分岐 */}
+      <div style={{
+        border: `1px dashed ${vermilion}`, padding: 20, marginBottom: 24, background: '#fff', position: 'relative',
+      }}>
+        <div style={{
+          position: 'absolute', top: -9, left: 16, padding: '0 8px', background: paper,
+          fontFamily: mono, fontSize: 10, letterSpacing: 1.2, color: vermilion,
+        }}>レーン分岐 ／ もっとも重い手動判断</div>
+
+        <div style={{ display: 'flex', gap: 16, alignItems: 'center', marginBottom: 18 }}>
+          <Decision num={3} question="即出力レーンか、資産化レーンか？" style={{ width: 340 }} />
+          <div style={{ flex: 1, fontSize: 11, color: inkSoft, lineHeight: 1.7, paddingLeft: 8 }}>
+            <span style={{ color: ink, fontWeight: 600 }}>基準は再利用予定と継続改善の有無。</span><br/>
+            一回きりで終わる価値か、経験値として育てる価値か。<br/>
+            <span style={{ fontFamily: mono, fontSize: 10, color: vermilion }}>※ GitHub の要否ではなく、仕事の性質で分ける</span>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
+          {/* 即出力 branch */}
+          <div style={{ border: `1px solid ${rule}`, padding: 16, background: paperWarm }}>
+            <div style={{ fontFamily: mono, fontSize: 9, color: vermilion, letterSpacing: 1.4, marginBottom: 4 }}>BRANCH · 即出力</div>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>速く届ける仕事</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <Action tag="Q4 · 入口" label="Claude Design を使うか？" kind="default" />
+              <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8, textAlign: 'center' }}>↓ YES が基本</div>
+              <Action tag="制作" label="Claude Design で生成 → 納品" kind="terminal" note="GitHub・Claude Code は必須ではない。" />
+              <div style={{
+                marginTop: 4, fontSize: 10.5, color: inkSoft, lineHeight: 1.6,
+                borderTop: `1px dashed ${rule}`, paddingTop: 8,
+              }}>
+                <span style={{ fontFamily: mono, fontSize: 9, color: vermilion }}>例</span>　プレゼン／単発資料／単発ビジュアル
+              </div>
+            </div>
+          </div>
+
+          {/* 資産化 branch */}
+          <div style={{ border: `1px solid ${ink}`, padding: 16, background: paperCool }}>
+            <div style={{ fontFamily: mono, fontSize: 9, color: indigo, letterSpacing: 1.4, marginBottom: 4 }}>BRANCH · 資産化</div>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>育てる仕事</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <Action tag="Q5 · 入口" label="Claude Design を使うか？" />
+              <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8, textAlign: 'center' }}>↓ 多くは YES</div>
+              <Action tag="Q6 · 実装連携" label="Claude Code を使うか？" note="UI・差分管理が必要なら YES" />
+              <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8, textAlign: 'center' }}>↓</div>
+              <Action tag="Q7 · 記憶" label="GitHub が必要か？" note="継続改善・差分管理・実装連携があるなら YES" />
+              <div style={{ fontFamily: mono, fontSize: 9, color: inkSoft, letterSpacing: 0.8, textAlign: 'center' }}>↓</div>
+              <Action tag="制作" label="handoff → Claude Code → GitHub管理" kind="auto" note="正本は GitHub 側に置く。" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Q8 */}
+      <div style={{ display: 'flex', gap: 16, alignItems: 'stretch', marginBottom: 32 }}>
+        <Decision num={8} question={<>再利用予定があるか？／作業後に何を還流するか？</>} style={{ width: 340, display: 'flex', flexDirection: 'column', justifyContent: 'center' }} />
+        <div style={{ flex: 1, border: `1px solid ${rule}`, background: '#fff', padding: 16 }}>
+          <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: 1.2, color: inkSoft, marginBottom: 8 }}>
+            着手前に「何を残すか」を決めておく
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 14 }}>
+            {[
+              { t: '構成・レイアウト', s: '再利用可能な型' },
+              { t: '見出し設計', s: '言い回しの再利用' },
+              { t: '部隊ルール', s: '運用観点の追加' },
+            ].map((x, i) => (
+              <div key={i} style={{ paddingLeft: 10, borderLeft: `2px solid ${indigo}` }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>{x.t}</div>
+                <div style={{ fontSize: 10.5, color: inkSoft, marginTop: 2 }}>{x.s}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 手動チェックポイント */}
+      <div style={{ marginBottom: 32 }}>
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+          <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: vermilion, marginRight: 12 }}>M</div>
+          <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>手動で行う場面</div>
+          <div style={{ flex: 1, height: 1, background: rule }} />
+          <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>MANUAL CHECKPOINTS</div>
+        </div>
+        <div style={{
+          border: `1px solid ${rule}`, background: vermilionSoft, padding: '14px 18px',
+          display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12,
+        }}>
+          {[
+            'レーン判定',
+            'GitHub 利用の要否判定',
+            '目的／読み手／成果物／注意点の確認',
+            'handoff 内容の確認',
+            '最終レビュー',
+            '作業後に残す知見の選別',
+          ].map((x, i) => (
+            <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+              <span style={{
+                fontFamily: mono, fontSize: 9, color: vermilion, letterSpacing: 0.8, width: 16,
+              }}>M{i + 1}</span>
+              <span style={{ fontSize: 11.5, color: ink, lineHeight: 1.5 }}>{x}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 還流経路 */}
+      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ fontFamily: mono, fontSize: 10, letterSpacing: 1.6, color: indigo, marginRight: 12 }}>R</div>
+        <div style={{ fontFamily: jpSerif, fontSize: 15, fontWeight: 500, marginRight: 12 }}>納品後の還流経路</div>
+        <div style={{ flex: 1, height: 1, background: rule }} />
+        <div style={{ fontFamily: mono, fontSize: 9, color: inkFaint, marginLeft: 12, letterSpacing: 1 }}>RETURN PATH</div>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'stretch', gap: 0 }}>
+        {[
+          { n: '01', t: '納品', s: '成果物を渡す', c: '#fff' },
+          { n: '02', t: '振り返り', s: '良かった点／弱かった点', c: paperWarm },
+          { n: '03', t: '選別', s: '残すべき知見を選ぶ', c: '#fff' },
+          { n: '04', t: '還流', s: 'design_library／squads／KnowledgeSystem', c: paperCool },
+          { n: '05', t: '次回', s: '部隊ルールとして機能する', c: '#fff' },
+        ].map((x, i, arr) => (
+          <React.Fragment key={i}>
+            <div style={{
+              flex: 1, border: `1px solid ${rule}`, background: x.c, padding: '14px 14px',
+              borderRight: i === arr.length - 1 ? `1px solid ${rule}` : 'none',
+            }}>
+              <div style={{ fontFamily: mono, fontSize: 9, color: indigo, letterSpacing: 1.2, marginBottom: 4 }}>
+                STEP {x.n}
+              </div>
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{x.t}</div>
+              <div style={{ fontSize: 10.5, color: inkSoft, lineHeight: 1.5 }}>{x.s}</div>
+            </div>
+            {i < arr.length - 1 && (
+              <div style={{
+                width: 24, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                background: paper,
+              }}>
+                <svg width="16" height="10" viewBox="0 0 16 10">
+                  <line x1="0" y1="5" x2="10" y2="5" stroke={ink} strokeWidth="1.2" strokeDasharray={i === 3 ? '3 2' : '0'} />
+                  <polyline points="8,2 14,5 8,8" fill="none" stroke={ink} strokeWidth="1.2" />
+                </svg>
+              </div>
+            )}
+          </React.Fragment>
+        ))}
+      </div>
+
+      <div style={{
+        marginTop: 12, fontFamily: mono, fontSize: 9.5, color: inkSoft, letterSpacing: 0.6,
+        textAlign: 'right',
+      }}>
+        ⇢ この還流が、Claude Design を使わない Claude Code 制作にも効く
+      </div>
+
+      {/* Footer */}
+      <div style={{
+        marginTop: 40, borderTop: `1px solid ${ink}`, paddingTop: 18,
+        display: 'flex', justifyContent: 'space-between',
+        fontFamily: mono, fontSize: 9, color: inkFaint, letterSpacing: 1.2,
+      }}>
+        <span>FIG. 02 — DECISION FLOW</span>
+        <span>← FIG. 01 システム全体構造</span>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================
+// App
+// ============================================================
+
+function App() {
+  return (
+    <DesignCanvas>
+      <DCSection
+        id="diagrams"
+        title="システム運用図"
+        subtitle="2枚組 ／ 全体構造と判断フロー ― FIG.01 → FIG.02 の順で読む"
+      >
+        <DCArtboard id="fig01" label="FIG. 01 ／ 全体構造と思想" width={1600} height={1820}>
+          <SystemDiagram />
+        </DCArtboard>
+        <DCArtboard id="fig02" label="FIG. 02 ／ 案件開始時の判断フロー" width={1600} height={1820}>
+          <DecisionDiagram />
+        </DCArtboard>
+      </DCSection>
+    </DesignCanvas>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
